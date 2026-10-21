@@ -14,7 +14,6 @@ from svr_roughness.algorithm import (
     iso_gaussian_filter_1d_kernel,
     pca_align_plane,
     rasterize_elevation_grid,
-    voxel_downsample,
 )
 from svr_roughness.analyze import analyze_points
 from svr_roughness.config import RoughnessConfig
@@ -23,25 +22,6 @@ from svr_roughness.io import load_points
 
 
 class TestAlgorithm(unittest.TestCase):
-    def test_voxel_downsample(self):
-        pts = np.array([
-            [0.0001, 0.0001, 0.0001],
-            [0.00015, 0.00015, 0.00015],
-            [0.01, 0.01, 0.01],
-        ])
-        down = voxel_downsample(pts, voxel_size_m=0.001)
-        self.assertEqual(len(down), 2)
-        np.testing.assert_allclose(down[0], [0.000125, 0.000125, 0.000125])
-
-    def test_voxel_downsample_empty_and_single(self):
-        empty = np.empty((0, 3), dtype=np.float64)
-        down_empty = voxel_downsample(empty, 0.001)
-        self.assertEqual(len(down_empty), 0)
-
-        single = np.array([[1.0, 2.0, 3.0]])
-        down_single = voxel_downsample(single, 0.001)
-        self.assertEqual(len(down_single), 1)
-        np.testing.assert_allclose(down_single[0], [1.0, 2.0, 3.0])
 
     def test_pca_align_plane(self):
         rng = np.random.default_rng(42)

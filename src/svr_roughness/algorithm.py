@@ -57,32 +57,6 @@ class PurePythonResult(NamedTuple):
     heatmap_grid_um: np.ndarray = None
 
 
-def voxel_downsample(points_m: np.ndarray, voxel_size_m: float) -> np.ndarray:
-    """Downsample point cloud using 3D voxel grid centroids (matching pcl::VoxelGrid).
-
-    Uses fast 1D key-based grouping for O(N) performance on large point clouds.
-    """
-    if len(points_m) == 0:
-        return points_m
-
-    min_pt = points_m.min(axis=0)
-    coords = np.floor((points_m - min_pt) / voxel_size_m).astype(np.int64)
-    max_c = coords.max(axis=0) + 1
-
-    stride_y = max_c[2]
-    stride_x = max_c[1] * stride_y
-    key = coords[:, 0] * stride_x + coords[:, 1] * stride_y + coords[:, 2]
-
-    _, inverse = np.unique(key, return_inverse=True)
-    counts = np.bincount(inverse)
-
-    downsampled = np.column_stack([
-        np.bincount(inverse, weights=points_m[:, dim]) / counts
-        for dim in range(3)
-    ])
-    return downsampled
-
-
 def pca_align_plane(points_m: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Align point cloud surface normal to +Z axis and oriented bounding box (OBB) to X/Y axes."""
     centroid = points_m.mean(axis=0)
@@ -685,14 +659,11 @@ def analyze_pure_python(
     long_cutoff_m = long_cutoff_mm * 0.001
     span_m = variogram_span_mm * 0.001
 
-    # Step 2: Voxel Grid Downsampling (fast robust plane fitting)
-    downsampled_m = voxel_downsample(pts_m, voxel_size_m)
-
-    # Step 3: Form Removal via PCA Plane Fitting & 2D OBB Alignment
-    _, _, eig_vecs = pca_align_plane(downsampled_m)
+    # Step 2: Form Removal via PCA Plane Fitting & 2D OBB Alignment
+    _, _, eig_vecs = pca_align_plane(pts_m)
     all_rotated_m = pts_m @ eig_vecs
 
-    # Step 4: 2.5D Regular Elevation Grid Rasterization (encompassing all scanned points)
+    # Step 3: 2.5D Regular Elevation Grid Rasterization (encompassing all scanned points)
     grid_z_m, valid_mask, origin_x_m, origin_y_m = rasterize_elevation_grid(all_rotated_m, voxel_size_m)
 
     # Dynamic instrument noise estimation on elevation grid via 2D discrete Laplacian MAD:
@@ -777,7 +748,7 @@ def analyze_pure_python(
         sa_um=sa_um,
         sq_um=sq_um,
         svr_um=svr_um,
-        processed_points=len(downsampled_m),
+        processed_points=len(pts),
         variogram_bins_um=var_bins_um,
         variogram_counts=var_counts,
         grid_width=width,
