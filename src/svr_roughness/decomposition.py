@@ -1,48 +1,78 @@
 from __future__ import annotations
 
-import logging
+import math
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from scipy import ndimage
-from scipy.spatial import cKDTree, ConvexHull
+from scipy.ndimage import binary_closing, binary_fill_holes, distance_transform_edt
+from scipy.spatial import cKDTree
 
-from .algorithm import analyze_pure_python
+from .algorithm import (
+    compute_heatmap_grid,
+    compute_variogram_and_svr,
+    detect_surface_abnormalities,
+    interpolate_heatmap_at_points,
+    pca_align_plane,
+    rasterize_elevation_grid,
+)
 from .config import RoughnessConfig
-
-logger = logging.getLogger(__name__)
+from .deployed_metrology import (
+    DeployedMetrologyConfig,
+    analyze_deployed_scan,
+    filter_boundary_normalized_bandpass,
+)
 from .io import load_points
-from .result import RoughnessResult, format_report
+from .result import PlaneFit, RoughnessResult
+from .segmentation import _kdtree_workers, segment_faces, voxel_downsample
+
+
+def _finite_round(value: float, ndigits: int) -> float | None:
+    val = float(value)
+    return round(val, ndigits) if math.isfinite(val) else None
 
 
 @dataclass(frozen=True)
 class DecompositionConfig:
     """Configuration for 3D multi-patch surface decomposition."""
 
-    plane_distance_thresh_mm: float = 1.5
-    edge_margin_mm: float = 3.0  # expansion radius around curvature-flagged edge seeds
+    plane_distance_thresh_mm: float = 1.4
+    edge_margin_mm: float = 0.0  # boundary peeling margin; 0.0 retains perimeter points and prevents artificial speckles
     edge_neighbor_radius_mm: float = 4.5
     edge_neighbor_count: int = 30
     edge_curvature_threshold: float = 0.02
-    cluster_cell_mm: float = 2.0
-    min_patch_points: int = 5000
-    min_patch_area_mm2: float = 400.0
+    cluster_cell_mm: float = 2.5
+    min_patch_points: int = 3000
+    min_patch_area_mm2: float = 8.0
     astm_min_area_mm2: float = 2500.0  # ASTM WK92969 §3.1.5 recommends >= 50x50 mm
-    max_faces: int = 12
+    max_faces: int = 24
     ransac_iterations: int = 250
-    subsample_target: int = 120000
-    parallel_angle_thresh_deg: float = 25.0
-    flatness_ratio_thresh: float = 0.06
-    min_plane_separation_mm: float = 10.0
+    subsample_target: int = 250000
+    parallel_angle_thresh_deg: float = 15.0
+    flatness_ratio_thresh: float = 0.002
+    min_plane_separation_mm: float = 4.0
+
+    # 3D Casting Metrology extensions
+    pitch_mm: float = 0.5
+    short_cutoff_mm: float = 1.0
+    default_long_cutoff_mm: float = 25.0
+    edge_angle_deg: float = 8.0
+    min_fillet_radius_mm: float = 4.0
+    max_chart_angle_deg: float = 14.0
+    support_guard_mm: float = 0.50
+    min_face_area_mm2: float = 80.0
+    carrier_order: int = 4
+    compute_point_metrics: bool = True
+    auto_hierarchical_cutoff: bool = True
 
 
 @dataclass
 class SurfacePatchResult:
-    """ASTM metrology results for an individual segmented 3D planar surface patch."""
+    """ASTM metrology results for an individual segmented 3D surface patch."""
 
     patch_id: int
     name: str
@@ -55,16 +85,59 @@ class SurfacePatchResult:
     roughness: RoughnessResult
     points: np.ndarray = field(repr=False)
     invalid_points: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)), repr=False)
+    point_svr: np.ndarray | None = field(default=None, repr=False)
+
+    # 3D Casting Metrology extensions
+    patch_type: str = "planar"
+    mean_radius_mm: float = float("inf")
+    inradius_mm: float = 0.0
+    coverage_pct: float = 0.0
+    quality_status: str = "PASS_COMPLIANT"
+    evaluated_area_mm2: float = 0.0
+    evaluated_cells: int = 0
+
+    @property
+    def face_id(self) -> int:
+        return self.patch_id
+
+    @property
+    def face_type(self) -> str:
+        return self.patch_type
+
+    @property
+    def svr_um(self) -> float:
+        return self.roughness.svr_um
+
+    @property
+    def sa_um(self) -> float:
+        return self.roughness.sa_um
+
+    @property
+    def sq_um(self) -> float:
+        return self.roughness.sq_um
+
+    @property
+    def total_area_mm2(self) -> float:
+        return self.area_mm2
+
+    @property
+    def cutoff_wavelength_mm(self) -> float:
+        return getattr(self.roughness.config, "long_cutoff_mm", 25.0) if self.roughness else 25.0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert patch result to clean JSON-serializable dictionary."""
         return {
             "patch_id": self.patch_id,
             "name": self.name,
+            "patch_type": getattr(self, "patch_type", "planar"),
+            "mean_radius_mm": _finite_round(self.mean_radius_mm, 1),
+            "inradius_mm": _finite_round(self.inradius_mm, 2),
+            "coverage_pct": _finite_round(self.coverage_pct, 1) or 0.0,
+            "quality_status": getattr(self, "quality_status", "PASS_COMPLIANT"),
             "normal": [round(float(x), 4) for x in self.normal],
             "centroid": [round(float(x), 2) for x in self.centroid],
-            "area_mm2": round(float(self.area_mm2), 1),
-            "dims_mm": [round(float(x), 1) for x in self.dims_mm],
+            "area_mm2": _finite_round(self.area_mm2, 1),
+            "dims_mm": [_finite_round(x, 1) for x in self.dims_mm],
             "point_count": int(self.point_count),
             "is_astm_compliant": bool(self.is_astm_compliant),
             "roughness": self.roughness.to_dict(),
@@ -88,9 +161,45 @@ class ObjectRoughnessResult:
     decomp_config: DecompositionConfig
     unassigned_points_arr: np.ndarray | None = field(default=None, repr=False)
 
+    # 3D Casting Metrology extensions
+    quality_status: str = "PASS_COMPLIANT"
+    gating_reasons: tuple[str, ...] = ()
+    evaluated_area_mm2: float = 0.0
+    evaluated_points: int = 0
+    part_coverage_pct: float = 0.0
+    area_weighted_svr_um: float = 0.0
+    point_eval_mask: np.ndarray | None = field(default=None, repr=False)
+    point_local_svr_um: np.ndarray | None = field(default=None, repr=False)
+
+    @property
+    def total_face_area_mm2(self) -> float:
+        return float(sum(p.area_mm2 for p in self.patches))
+
+    @property
+    def face_coverage_pct(self) -> float:
+        tot = self.total_face_area_mm2
+        return 100.0 * self.evaluated_area_mm2 / max(tot, 1e-12) if tot > 0 else 0.0
+
+    @property
+    def mean_radius_mm(self) -> float:
+        radii = [p.mean_radius_mm for p in self.patches if np.isfinite(p.mean_radius_mm)]
+        return float(np.mean(radii)) if radii else float("inf")
+
     @property
     def patch_count(self) -> int:
         return len(self.patches)
+
+    @property
+    def faces(self) -> list[SurfacePatchResult]:
+        return self.patches
+
+    @property
+    def num_faces(self) -> int:
+        return len(self.patches)
+
+    @property
+    def scan_quality_status(self) -> str:
+        return self.quality_status
 
     def to_dict(self) -> dict[str, Any]:
         """Convert object result to clean JSON-serializable dictionary."""
@@ -99,11 +208,14 @@ class ObjectRoughnessResult:
             "total_points": int(self.total_points),
             "assigned_points": int(self.assigned_points),
             "unassigned_points": int(self.unassigned_points),
-            "coverage_pct": round(float(self.coverage_pct), 1),
-            "mean_svr_um": round(float(self.mean_svr_um), 3),
-            "worst_svr_um": round(float(self.worst_svr_um), 3),
-            "best_svr_um": round(float(self.best_svr_um), 3),
-            "dominant_patch_id": self.dominant_patch.patch_id,
+            "coverage_pct": _finite_round(self.coverage_pct, 1),
+            "mean_svr_um": _finite_round(self.mean_svr_um, 3),
+            "worst_svr_um": _finite_round(self.worst_svr_um, 3),
+            "best_svr_um": _finite_round(self.best_svr_um, 3),
+            "area_weighted_svr_um": _finite_round(self.area_weighted_svr_um, 3),
+            "part_coverage_pct": _finite_round(self.part_coverage_pct, 1),
+            "quality_status": self.quality_status,
+            "dominant_patch_id": self.dominant_patch.patch_id if self.dominant_patch else 1,
             "patches": [p.to_dict() for p in self.patches],
         }
 
@@ -169,7 +281,7 @@ class ObjectRoughnessResult:
 
 def is_planar_surface(
     points: npt.ArrayLike,
-    flatness_ratio_thresh: float = 0.06,
+    flatness_ratio_thresh: float = 0.002,
     subsample_max: int = 50000,
 ) -> bool:
     """Determine whether an Nx3 point cloud represents a single planar surface patch."""
@@ -202,7 +314,7 @@ def _near_face_boundary(points: np.ndarray, radius_mm: float, cell_mm: float = 1
     centered = points - points.mean(axis=0)
     _, _, axes = np.linalg.svd(centered, full_matrices=False)
     uv = centered @ axes[:2].T
-    cells = np.floor((uv - uv.min(axis=0)) / cell_mm).astype(np.int64)
+    cells = np.floor((uv - uv.min(axis=0)) / cell_mm).astype(np.intp)
     shape = cells.max(axis=0) + 1
     if np.prod(shape) > max(4_000_000, len(points) * 100):
         return np.zeros(len(points), dtype=bool)
@@ -245,7 +357,8 @@ def _curvature_edge_mask(
     # Restricting edge seeds to the boundary zone of the face first skips
     # expensive KD-tree queries and 3x3 eigenvalue decompositions on 90-95% of points.
     if boundary is None:
-        boundary = _near_face_boundary(cand_pts, config.edge_margin_mm)
+        margin = config.edge_margin_mm if config.edge_margin_mm > 0 else 2.5
+        boundary = _near_face_boundary(cand_pts, margin)
     if not np.any(boundary):
         return np.zeros(len(candidates), dtype=bool)
 
@@ -259,7 +372,7 @@ def _curvature_edge_mask(
     _, indices = tree.query(
         points[sub_cands], k=k,
         distance_upper_bound=config.edge_neighbor_radius_mm,
-        workers=-1,
+        workers=_kdtree_workers(),
     )
     if indices.ndim == 1:
         indices = indices[:, None]
@@ -294,7 +407,7 @@ def _curvature_edge_mask(
         distance, _ = seed_tree.query(
             cand_pts[boundary],
             distance_upper_bound=config.edge_margin_mm,
-            workers=-1,
+            workers=_kdtree_workers(),
         )
         flagged[boundary] |= (distance <= config.edge_margin_mm)
 
@@ -317,7 +430,7 @@ def _stat_outlier_filter(
 
     tree = cKDTree(points)
     k = min(k_neighbors + 1, len(points))  # +1 because query includes self
-    dists, _ = tree.query(points, k=k, workers=-1)
+    dists, _ = tree.query(points, k=k, workers=_kdtree_workers())
 
     # Mean distance to K nearest neighbors (exclude self at index 0)
     mean_dists = dists[:, 1:].mean(axis=1)
@@ -336,7 +449,7 @@ def _largest_spatial_component(points: np.ndarray, cell_mm: float) -> np.ndarray
     centered = points - points.mean(axis=0)
     _, _, axes = np.linalg.svd(centered, full_matrices=False)
     uv = centered @ axes[:2].T
-    cells = np.floor((uv - uv.min(axis=0)) / cell_mm).astype(np.int64)
+    cells = np.floor((uv - uv.min(axis=0)) / cell_mm).astype(np.intp)
     shape = cells.max(axis=0) + 1
     if np.prod(shape) > max(4_000_000, len(points) * 100):
         return np.ones(len(points), dtype=bool)
@@ -355,11 +468,8 @@ def _clean_face_points(
     cand_idx: np.ndarray,
     decomp_config: DecompositionConfig,
     edge_tree: cKDTree,
-    plane_n: np.ndarray | None = None,
-    plane_models: list[tuple[np.ndarray, float, np.ndarray]] | None = None,
-    current_model_idx: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Clean candidate face points through Phases 1-4 (spatial, edge, outlier, and residual)."""
+    """Clean candidate face points through spatial, edge, outlier, and residual filters."""
     cand_pts = points[cand_idx]
 
     # ── Phase 1: Spatial component filter ──
@@ -367,32 +477,15 @@ def _clean_face_points(
     connected_idx = cand_idx[connected]
     connected_pts = points[connected_idx]
 
-    # ── Phase 2: Boundary edge peeling & curvature detection ──
-    adj_edge_mask = np.zeros(len(connected_pts), dtype=bool)
-    if plane_models and current_model_idx is not None and len(plane_models) > 1 and decomp_config.edge_margin_mm > 0:
-        cos_thresh = np.cos(np.radians(decomp_config.parallel_angle_thresh_deg))
-        for j, (other_n, other_d, _) in enumerate(plane_models):
-            if current_model_idx == j:
-                continue
-            dot = abs(float(np.dot(plane_n, other_n)))
-            if dot < cos_thresh:
-                signed_dist = np.dot(connected_pts, other_n) + other_d
-                adj_edge_mask |= (signed_dist > -decomp_config.edge_margin_mm)
-
-    outer_boundary = (
+    # ── Phase 2: Curvature edge filtering ──
+    boundary = (
         _near_face_boundary(connected_pts, decomp_config.edge_margin_mm)
         if decomp_config.edge_margin_mm > 0
         else np.zeros(len(connected_pts), dtype=bool)
     )
-    curv_edge_mask = _curvature_edge_mask(
-        points, connected_idx, decomp_config, edge_tree, boundary=outer_boundary
+    edge_mask = _curvature_edge_mask(
+        points, connected_idx, decomp_config, edge_tree, boundary=boundary
     )
-    outer_edge_mask = (
-        outer_boundary
-        if (plane_models and len(plane_models) > 1 and decomp_config.edge_margin_mm > 0)
-        else np.zeros(len(connected_pts), dtype=bool)
-    )
-    edge_mask = adj_edge_mask | curv_edge_mask | outer_edge_mask
     clean_idx = connected_idx[~edge_mask]
     clean_pts = points[clean_idx]
 
@@ -456,13 +549,508 @@ def _clean_face_points(
     return face_idx, face_pts, invalid_pts
 
 
+def _fill_interior_grid_gaps(grid: np.ndarray, target_mask: np.ndarray, passes: int = 3) -> np.ndarray:
+    """Fill small interior NaN dropouts inside a closed face mask by local neighbor averaging."""
+    out = np.asarray(grid, dtype=np.float64).copy()
+    if not np.any(target_mask & ~np.isfinite(out)):
+        return out
+    kernel = np.array([[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]], dtype=np.float64)
+    for _ in range(passes):
+        holes = target_mask & ~np.isfinite(out)
+        if not np.any(holes):
+            break
+        fin = np.isfinite(out)
+        vals = np.where(fin, out, 0.0)
+        num = ndimage.convolve(vals, kernel, mode="constant", cval=0.0)
+        den = ndimage.convolve(fin.astype(np.float64), kernel, mode="constant", cval=0.0)
+        fill_here = holes & (den > 0.0)
+        if not np.any(fill_here):
+            break
+        out[fill_here] = num[fill_here] / den[fill_here]
+    return out
+
+
+def _perimeter_distance_mm(valid: np.ndarray, pitch_mm: float) -> np.ndarray:
+    """Distance from the true outer perimeter, ignoring small interior scan dropouts."""
+    closed = binary_fill_holes(binary_closing(valid, structure=np.ones((5, 5), dtype=bool)))
+    return distance_transform_edt(np.pad(closed, 1, constant_values=False))[1:-1, 1:-1] * pitch_mm
+
+
+def _analyze_planar_face_boundary_normalized(
+    face_pts: np.ndarray,
+    config: RoughnessConfig,
+    compute_point_metrics: bool = True,
+) -> tuple[RoughnessResult, np.ndarray | None, float]:
+    """Compute ASTM WK92969 roughness on an arbitrarily shaped planar face using ISO boundary-normalized bandpass."""
+    pts_m = face_pts * 0.001
+    rot_m, _, basis = pca_align_plane(pts_m)
+    xy_m = rot_m[:, :2]
+    if len(xy_m) > 15_000:
+        seed = xy_m[len(xy_m) // 2]
+        d1 = np.abs(xy_m[:, 0] - seed[0]) + np.abs(xy_m[:, 1] - seed[1])
+        ball_idx = np.argpartition(d1, 5999)[:6000]
+        ball = xy_m[ball_idx]
+        inner_idx = np.argpartition(d1[ball_idx], 1999)[:2000]
+        d_nn, _ = cKDTree(ball).query(ball[inner_idx], k=2)
+    else:
+        f_tree = cKDTree(xy_m)
+        d_nn, _ = f_tree.query(xy_m, k=min(2, len(xy_m)))
+    local_nn_mm = float(np.median(d_nn[:, 1]) * 1000.0) if d_nn.shape[1] > 1 else config.grid_mm
+    pitch_mm = max(config.grid_mm, local_nn_mm)
+
+    grid_m, valid, ox, oy = rasterize_elevation_grid(
+        rot_m, pitch_mm * 0.001, check_density=False, method="nearest"
+    )
+    grid_mm = np.where(valid, grid_m * 1000.0, 0.0)
+    H_g, W_g = grid_mm.shape
+    uu_g = np.arange(W_g) * pitch_mm + (ox * 1000.0)
+    vv_g = np.arange(H_g) * pitch_mm + (oy * 1000.0)
+    UU_g, VV_g = np.meshgrid(uu_g, vv_g)
+
+    u_v, v_v, z_v = UU_g[valid], VV_g[valid], grid_mm[valid]
+    if len(z_v) < 12:
+        raise ValueError("Insufficient raster cells for planar roughness")
+
+    A_plane = np.column_stack([u_v, v_v, np.ones_like(u_v)])
+    sol_p, _, _, _ = np.linalg.lstsq(A_plane, z_v, rcond=1e-4)
+    rms_plane = float(np.sqrt(np.mean((z_v - A_plane @ sol_p) ** 2)))
+    carrier = sol_p[0] * UU_g + sol_p[1] * VV_g + sol_p[2]
+
+    # Auto-promote bowed walls to quadric form removal without reclassifying flat rough plates
+    promoted_radius = float("inf")
+    if rms_plane > 0.18 and len(z_v) >= 24:
+        A_quad = np.column_stack([u_v**2, u_v * v_v, v_v**2, u_v, v_v, np.ones_like(u_v)])
+        sol_q, _, _, _ = np.linalg.lstsq(A_quad, z_v, rcond=1e-4)
+        rms_quad = float(np.sqrt(np.mean((z_v - A_quad @ sol_q) ** 2)))
+        H_mat = np.array([[2.0 * sol_q[0], sol_q[1]], [sol_q[1], 2.0 * sol_q[2]]])
+        max_k = float(np.max(np.abs(np.linalg.eigvalsh(H_mat))))
+        min_radius = float(1.0 / max(max_k, 1e-6))
+        if 6.0 <= min_radius < 200.0 and rms_quad < 0.60 * rms_plane:
+            carrier = (
+                sol_q[0] * UU_g**2
+                + sol_q[1] * UU_g * VV_g
+                + sol_q[2] * VV_g**2
+                + sol_q[3] * UU_g
+                + sol_q[4] * VV_g
+                + sol_q[5]
+            )
+            promoted_radius = min_radius
+
+    res_mm = np.where(valid, grid_mm - carrier, 0.0)
+
+    # Prune perimeter rounded-edge/fillet roll-off (where smoothed macro surface slopes > 0.11)
+    sig_cells = max(1.0, 1.0 / pitch_mm)
+    w_m = valid.astype(np.float64)
+    m_num = ndimage.gaussian_filter(np.where(valid, res_mm, 0.0), sigma=sig_cells, mode="constant", cval=0.0)
+    m_den = ndimage.gaussian_filter(w_m, sigma=sig_cells, mode="constant", cval=0.0)
+    macro_z = np.where(valid & (m_den > 0.2), m_num / np.maximum(m_den, 1e-6), 0.0)
+    gx = np.zeros_like(macro_z)
+    gy = np.zeros_like(macro_z)
+    if W_g >= 3:
+        vx = valid[:, 2:] & valid[:, :-2]
+        gx[:, 1:-1] = np.where(vx, (macro_z[:, 2:] - macro_z[:, :-2]) / (2.0 * pitch_mm), 0.0)
+    if H_g >= 3:
+        vy = valid[2:, :] & valid[:-2, :]
+        gy[1:-1, :] = np.where(vy, (macro_z[2:, :] - macro_z[:-2, :]) / (2.0 * pitch_mm), 0.0)
+    grad = np.hypot(gx, gy)
+    dt_raw = _perimeter_distance_mm(valid, pitch_mm)
+    mad_macro = 1.4826 * float(np.median(np.abs(macro_z[valid])))
+    bad_rolloff = valid & (dt_raw <= 4.0) & ((grad > 0.11) | (np.abs(macro_z) > max(0.22, 3.2 * mad_macro)))
+    clean_valid = valid & (~bad_rolloff)
+    valid_changed = False
+    if np.any(bad_rolloff) and np.count_nonzero(clean_valid) >= 20:
+        valid = clean_valid
+        valid_changed = True
+
+    # Suppress isolated 1-cell scanner spikes surrounded by quiet neighbors (preserves >= 2 mm^2 abnormalities)
+    if H_g >= 3 and W_g >= 3 and np.any(valid):
+        mad_res = 1.4826 * float(np.median(np.abs(res_mm[valid])))
+        spike_thresh = max(0.35, 6.0 * mad_res)
+        nbr_quiet = max(0.25, 4.0 * mad_res)
+        n4_v = valid[1:-1, 1:-1] & valid[:-2, 1:-1] & valid[2:, 1:-1] & valid[1:-1, :-2] & valid[1:-1, 2:]
+        nbr_avg = 0.25 * (res_mm[:-2, 1:-1] + res_mm[2:, 1:-1] + res_mm[1:-1, :-2] + res_mm[1:-1, 2:])
+        all_quiet = (
+            (np.abs(res_mm[:-2, 1:-1]) <= nbr_quiet)
+            & (np.abs(res_mm[2:, 1:-1]) <= nbr_quiet)
+            & (np.abs(res_mm[1:-1, :-2]) <= nbr_quiet)
+            & (np.abs(res_mm[1:-1, 2:]) <= nbr_quiet)
+        )
+        iso_spike = n4_v & all_quiet & (np.abs(res_mm[1:-1, 1:-1] - nbr_avg) > spike_thresh)
+        if np.any(iso_spike):
+            valid[1:-1, 1:-1] &= ~iso_spike
+            res_mm[1:-1, 1:-1][iso_spike] = 0.0
+            valid_changed = True
+
+    filt = filter_boundary_normalized_bandpass(
+        res_mm,
+        valid,
+        pitch_mm=pitch_mm,
+        short_cutoff_mm=config.short_cutoff_mm,
+        long_cutoff_mm=config.long_cutoff_mm,
+    )
+
+    dt = _perimeter_distance_mm(valid, pitch_mm) if valid_changed else dt_raw
+    guard_val = max(1.0, pitch_mm * 1.5)
+    eligible = valid & (dt >= guard_val)
+    if np.count_nonzero(eligible) < 12:
+        eligible = valid
+
+    sa_um, sq_um, svr_raw_um, var_bins, var_counts = compute_variogram_and_svr(
+        filt * 0.001,
+        pitch_mm * 0.001,
+        points_on_var=config.svr_points,
+        span_m=config.svr_span_mm * 0.001,
+        valid_mask=eligible,
+    )
+
+    # Short-cutoff bandpass already attenuates sensor white noise; avoid double-subtraction
+    noise_floor_um = 0.0
+    svr_um = svr_raw_um
+
+    centroid = tuple(float(x) for x in np.mean(face_pts, axis=0))
+    diff = face_pts - centroid
+    coords = np.column_stack([
+        np.dot(diff, basis[:, 0]),
+        np.dot(diff, basis[:, 1]),
+        np.dot(diff, basis[:, 2]),
+    ])
+    plane = PlaneFit(
+        centroid=centroid,
+        normal=tuple(float(x) for x in basis[:, 2]),
+        x_axis=tuple(float(x) for x in basis[:, 0]),
+        y_axis=tuple(float(x) for x in basis[:, 1]),
+        coords=coords,
+    )
+
+    closed_valid = binary_fill_holes(binary_closing(valid, structure=np.ones((3, 3), dtype=bool)))
+    grid_z_mm = _fill_interior_grid_gaps(np.where(valid, filt, np.nan), closed_valid)
+    elev_grid_mm = _fill_interior_grid_gaps(np.where(valid, grid_mm, np.nan), closed_valid)
+    hmap = None
+    pt_svr = None
+    if compute_point_metrics or config.detect_abnormalities:
+        # Mask out outer guard border cells before local Svr heatmap convolution, closing 1-cell dropouts
+        closed_elig = binary_fill_holes(binary_closing(eligible, structure=np.ones((3, 3), dtype=bool)))
+        filt_elig = _fill_interior_grid_gaps(np.where(eligible, filt, np.nan), closed_elig)
+        hmap = compute_heatmap_grid(filt_elig, pitch_mm, radius_mm=5.0)
+        if compute_point_metrics:
+            u_p = coords[:, 0]
+            v_p = coords[:, 1]
+            interp = interpolate_heatmap_at_points(hmap, float(ox * 1000.0), float(oy * 1000.0), pitch_mm, u_p, v_p)
+            pt_svr = np.nan_to_num(interp, nan=svr_um)
+
+    abnormalities = ()
+    abnormal_mask = None
+    svr_clean_um = svr_um
+    if config.detect_abnormalities:
+        abn_list, abn_mask = detect_surface_abnormalities(
+            grid_z_mm,
+            pitch_mm,
+            svr_um,
+            threshold_factor=config.abnormality_threshold,
+            min_area_mm2=config.min_abnormality_area_mm2,
+            valid_mask=np.isfinite(grid_z_mm),
+            heatmap_grid_um=hmap,
+        )
+        abnormalities = tuple(abn_list)
+        abnormal_mask = abn_mask
+        if abnormalities:
+            clean_elig = eligible & ~abn_mask
+            if np.any(clean_elig):
+                _, _, svr_clean_um, _, _ = compute_variogram_and_svr(
+                    filt * 0.001,
+                    pitch_mm * 0.001,
+                    points_on_var=config.svr_points,
+                    span_m=config.svr_span_mm * 0.001,
+                    valid_mask=clean_elig,
+                )
+
+    res = RoughnessResult(
+        svr_um=svr_um,
+        sa_um=sa_um,
+        sq_um=sq_um,
+        noise_floor_um=noise_floor_um,
+        svr_raw_um=svr_raw_um,
+        points=len(face_pts),
+        processed_points=int(np.count_nonzero(eligible)),
+        plane=plane,
+        grid=grid_z_mm,
+        elevation_grid=elev_grid_mm,
+        grid_pitch_mm=pitch_mm,
+        grid_origin_mm=(float(ox * 1000.0), float(oy * 1000.0)),
+        variogram_bins_um=var_bins,
+        variogram_counts=var_counts,
+        config=config,
+        abnormalities=abnormalities,
+        svr_clean_um=svr_clean_um,
+        abnormal_mask=abnormal_mask,
+        heatmap_grid_um=hmap,
+    )
+    return res, pt_svr, promoted_radius
+
+
+def _analyze_segmented_faces(
+    points: np.ndarray,
+    config: RoughnessConfig | None = None,
+    decomp_config: DecompositionConfig | None = None,
+    progress: Callable[[str, float], None] | None = None,
+) -> ObjectRoughnessResult:
+    """Segment 3D faces and compute per-face ASTM/local metrology."""
+    cfg = config or RoughnessConfig()
+    d_cfg = decomp_config or DecompositionConfig()
+    total_pts = len(points)
+
+    if progress:
+        progress("Segmenting 3D faces", 0.15)
+
+    full_labels, models = segment_faces(
+        points,
+        plane_dist=max(1.5, d_cfg.plane_distance_thresh_mm),
+        max_faces=max(24, d_cfg.max_faces),
+    )
+
+    if not models:
+        raise RuntimeError("No planar or curved macro faces could be extracted from 3D object scan")
+
+    patches: list[SurfacePatchResult] = []
+    assigned_mask = np.zeros(total_pts, dtype=bool)
+    ordered_fids = sorted(models.keys())
+    if d_cfg.max_faces > 0:
+        ordered_fids = ordered_fids[:d_cfg.max_faces]
+
+    for idx, fid in enumerate(ordered_fids):
+        m = models[fid]
+        face_idx = np.flatnonzero(full_labels == fid)
+        if len(face_idx) < 20:
+            continue
+        face_pts = points[face_idx]
+
+        if progress:
+            pct = 0.50 + 0.45 * (idx / max(1, len(ordered_fids)))
+            progress(f"Computing roughness for Face {idx + 1}/{len(ordered_fids)}", pct)
+
+        inv_pts = np.zeros((0, 3), dtype=np.float64)
+        if d_cfg.edge_margin_mm > 0 and len(face_pts) > 20:
+            b_mask = _near_face_boundary(face_pts, d_cfg.edge_margin_mm)
+            if np.any(b_mask):
+                inv_pts = face_pts[b_mask]
+                face_pts = face_pts[~b_mask]
+                face_idx = face_idx[~b_mask]
+
+        if len(face_pts) < 20:
+            continue
+
+        m_type = m.get("type", "plane")
+        r: RoughnessResult | None = None
+        face_pt_svr: np.ndarray | None = None
+        patch_type = "planar"
+        mean_radius_mm = float("inf")
+        area_mm2 = 0.0
+        dims = (0.0, 0.0)
+        normal = tuple(float(x) for x in m.get("normal", (0.0, 0.0, 1.0)))
+        centroid = tuple(float(x) for x in np.mean(face_pts, axis=0))
+
+        if m_type == "curved":
+            patch_type = "curved"
+            pitch_c = max(0.5, d_cfg.pitch_mm if d_cfg.pitch_mm > 0 else cfg.grid_mm)
+            eval_c = voxel_downsample(face_pts, pitch_c)
+            if len(eval_c) > 15000:
+                eval_c = eval_c[::(len(eval_c) + 14999) // 15000]
+            dm_cfg = DeployedMetrologyConfig(
+                pitch_mm=pitch_c,
+                default_long_cutoff_mm=d_cfg.default_long_cutoff_mm or cfg.long_cutoff_mm,
+                short_cutoff_mm=d_cfg.short_cutoff_mm or cfg.short_cutoff_mm,
+                min_fillet_radius_mm=max(6.0, d_cfg.min_fillet_radius_mm),
+                edge_angle_deg=min(8.0, d_cfg.edge_angle_deg),
+                support_guard_mm=max(1.0, d_cfg.support_guard_mm),
+                min_face_area_mm2=min(d_cfg.min_patch_area_mm2, d_cfg.min_face_area_mm2),
+                max_chart_angle_deg=14.0,
+                auto_hierarchical_cutoff=d_cfg.auto_hierarchical_cutoff,
+                compute_point_metrics=d_cfg.compute_point_metrics,
+            )
+            dm_res = analyze_deployed_scan(eval_c, config=dm_cfg)
+            if dm_res.num_faces >= 1 and dm_res.faces:
+                f_rep = max(dm_res.faces, key=lambda f: f.total_area_mm2)
+                area_mm2 = float(sum(f.total_area_mm2 for f in dm_res.faces))
+                tot_eval_c = sum(f.evaluated_area_mm2 for f in dm_res.faces)
+                if tot_eval_c > 0:
+                    f_svr = sum(f.svr_um * f.evaluated_area_mm2 for f in dm_res.faces) / tot_eval_c
+                    f_sa = sum(f.sa_um * f.evaluated_area_mm2 for f in dm_res.faces) / tot_eval_c
+                    f_sq = sum(f.sq_um * f.evaluated_area_mm2 for f in dm_res.faces) / tot_eval_c
+                else:
+                    f_svr, f_sa, f_sq = f_rep.svr_um, f_rep.sa_um, f_rep.sq_um
+
+                basis = getattr(f_rep, "basis", None)
+                if basis is None:
+                    basis = np.eye(3)
+                diff = face_pts - f_rep.centroid
+                u_p = np.dot(diff, basis[:, 0])
+                v_p = np.dot(diff, basis[:, 1])
+                w_p = np.dot(diff, basis[:, 2])
+                dims = (round(float(max(np.ptp(u_p), np.ptp(v_p))), 1), round(float(min(np.ptp(u_p), np.ptp(v_p))), 1))
+                plane = PlaneFit(
+                    centroid=f_rep.centroid,
+                    normal=f_rep.normal,
+                    x_axis=tuple(float(x) for x in basis[:, 0]),
+                    y_axis=tuple(float(x) for x in basis[:, 1]),
+                    coords=np.column_stack([u_p, v_p, w_p]),
+                )
+                grid_z = getattr(f_rep, "grid_z_mm", None)
+                v_bins = getattr(f_rep, "variogram_bins_um", None)
+                v_counts = getattr(f_rep, "variogram_counts", None)
+                rep_pitch = float(getattr(f_rep, "pitch_mm", 0.0) or dm_cfg.pitch_mm)
+                c_abns = ()
+                c_abn_mask = None
+                c_svr_clean = f_svr
+                if cfg.detect_abnormalities and grid_z is not None:
+                    abn_list_c, abn_mask_c = detect_surface_abnormalities(
+                        grid_z,
+                        rep_pitch,
+                        f_svr,
+                        threshold_factor=cfg.abnormality_threshold,
+                        min_area_mm2=cfg.min_abnormality_area_mm2,
+                        valid_mask=np.isfinite(grid_z),
+                        heatmap_grid_um=getattr(f_rep, "heatmap_grid_um", None),
+                    )
+                    c_abns = tuple(abn_list_c)
+                    c_abn_mask = abn_mask_c
+                    if c_abns:
+                        clean_c = np.isfinite(grid_z) & ~abn_mask_c
+                        if np.any(clean_c):
+                            _, _, c_svr_clean, _, _ = compute_variogram_and_svr(
+                                np.where(clean_c, grid_z, 0.0) * 0.001,
+                                rep_pitch * 0.001,
+                                points_on_var=cfg.svr_points,
+                                span_m=cfg.svr_span_mm * 0.001,
+                                valid_mask=clean_c,
+                            )
+                r = RoughnessResult(
+                    svr_um=f_svr,
+                    sa_um=f_sa,
+                    sq_um=f_sq,
+                    noise_floor_um=0.0,
+                    svr_raw_um=f_svr,
+                    points=len(face_pts),
+                    processed_points=sum(f.evaluated_cells for f in dm_res.faces),
+                    plane=plane,
+                    grid=grid_z,
+                    grid_pitch_mm=rep_pitch,
+                    grid_origin_mm=getattr(f_rep, "grid_origin_mm", (0.0, 0.0)),
+                    variogram_bins_um=v_bins if v_bins is not None else np.zeros(10),
+                    variogram_counts=v_counts if v_counts is not None else np.zeros(10, dtype=int),
+                    config=cfg,
+                    heatmap_grid_um=getattr(f_rep, "heatmap_grid_um", None),
+                    abnormalities=c_abns,
+                    svr_clean_um=c_svr_clean,
+                    abnormal_mask=c_abn_mask,
+                    elevation_grid=getattr(f_rep, "elevation_grid_mm", grid_z),
+                )
+                normal = f_rep.normal
+                centroid = f_rep.centroid
+                mean_radius_mm = f_rep.mean_radius_mm
+                if getattr(dm_res, "point_local_svr_um", None) is not None:
+                    _, nn_c = cKDTree(eval_c).query(face_pts, workers=_kdtree_workers())
+                    raw_svr = dm_res.point_local_svr_um[nn_c]
+                    max_phys = max(150.0, f_svr * 2.2)
+                    face_pt_svr = np.where(np.isfinite(raw_svr), np.clip(raw_svr, 0.0, max_phys), f_svr)
+
+        if r is None:
+            patch_type = "planar"
+            try:
+                r, face_pt_svr, promoted_r = _analyze_planar_face_boundary_normalized(
+                    face_pts, config=cfg, compute_point_metrics=d_cfg.compute_point_metrics
+                )
+            except (ValueError, RuntimeError):
+                continue
+
+            if math.isfinite(promoted_r):
+                patch_type = "curved"
+                mean_radius_mm = promoted_r
+
+            normal = tuple(float(x) for x in r.plane.normal)
+            centroid = tuple(float(x) for x in r.plane.centroid)
+            u_p = r.plane.coords[:, 0]
+            v_p = r.plane.coords[:, 1]
+            dims = (round(float(max(np.ptp(u_p), np.ptp(v_p))), 1), round(float(min(np.ptp(u_p), np.ptp(v_p))), 1))
+            area_mm2 = max(1.0, float(dims[0] * dims[1]))
+            if face_pt_svr is None:
+                face_pt_svr = np.full(len(face_pts), float(r.svr_um))
+
+        assigned_mask[face_idx] = True
+        is_compliant = bool(area_mm2 >= d_cfg.astm_min_area_mm2 and min(dims) >= 50.0)
+        tag = "Curved" if patch_type == "curved" else "Face"
+        patch_name = f"{tag} {len(patches) + 1} ({dims[0]:.0f}×{dims[1]:.0f} mm)"
+        cov_pct = float(np.count_nonzero(~np.isnan(r.grid)) / r.grid.size * 100.0) if (r.grid is not None and r.grid.size > 0) else 100.0
+
+        patches.append(
+            SurfacePatchResult(
+                patch_id=len(patches) + 1,
+                name=patch_name,
+                normal=normal,
+                centroid=centroid,
+                area_mm2=area_mm2,
+                dims_mm=dims,
+                point_count=len(face_pts),
+                is_astm_compliant=is_compliant,
+                roughness=r,
+                points=face_pts,
+                invalid_points=inv_pts,
+                point_svr=face_pt_svr,
+                patch_type=patch_type,
+                mean_radius_mm=mean_radius_mm,
+                inradius_mm=float(min(dims) / 2.0),
+                coverage_pct=cov_pct,
+                quality_status="PASS_COMPLIANT",
+                evaluated_area_mm2=area_mm2,
+                evaluated_cells=len(face_pts),
+            )
+        )
+
+    if not patches:
+        raise RuntimeError("No planar or curved macro faces could be extracted from 3D object scan")
+
+    if progress:
+        progress("Complete", 1.0)
+
+    unassigned_pts = points[~assigned_mask]
+    total_assigned = int(np.sum(assigned_mask))
+    coverage = 100.0 * total_assigned / max(total_pts, 1)
+    areas = np.array([p.area_mm2 for p in patches])
+    svrs = np.array([p.roughness.svr_um for p in patches])
+    mean_svr = float(np.sum(areas * svrs) / max(float(np.sum(areas)), 1e-12))
+    worst_svr = float(np.max(svrs))
+    best_svr = float(np.min(svrs))
+    eval_area = float(sum(p.evaluated_area_mm2 for p in patches))
+    eval_pts = int(sum(p.evaluated_cells for p in patches))
+
+    return ObjectRoughnessResult(
+        patches=patches,
+        total_points=total_pts,
+        assigned_points=total_assigned,
+        unassigned_points=len(unassigned_pts),
+        coverage_pct=coverage,
+        mean_svr_um=mean_svr,
+        worst_svr_um=worst_svr,
+        best_svr_um=best_svr,
+        dominant_patch=patches[0],
+        config=cfg,
+        decomp_config=d_cfg,
+        unassigned_points_arr=unassigned_pts,
+        quality_status="PASS_COMPLIANT",
+        gating_reasons=(),
+        evaluated_area_mm2=eval_area,
+        evaluated_points=eval_pts,
+        part_coverage_pct=coverage,
+        area_weighted_svr_um=mean_svr,
+    )
+
+
 def decompose_3d_object(
     points_or_file: str | Path | npt.ArrayLike,
     config: RoughnessConfig | None = None,
     decomp_config: DecompositionConfig | None = None,
     progress: Callable[[str, float], None] | None = None,
 ) -> ObjectRoughnessResult:
-    """Decompose a complete 3D object scan into ASTM WK92969 planar surface patches and compute metrology.
+    """Decompose a complete 3D object scan into surface patches and compute ASTM WK92969 metrology.
 
     Parameters
     ----------
@@ -483,7 +1071,11 @@ def decompose_3d_object(
     if config is None:
         config = RoughnessConfig()
     if decomp_config is None:
-        decomp_config = DecompositionConfig()
+        decomp_config = DecompositionConfig(
+            pitch_mm=config.grid_mm,
+            short_cutoff_mm=config.short_cutoff_mm,
+            default_long_cutoff_mm=config.long_cutoff_mm,
+        )
 
     if progress:
         progress("Loading 3D scan points", 0.05)
@@ -498,8 +1090,53 @@ def decompose_3d_object(
         raise ValueError("Expected an Nx3 point array")
     points = points[finite]
     total_pts = len(points)
-    if total_pts < decomp_config.min_patch_points:
+    if total_pts < min(20, decomp_config.min_patch_points):
         raise ValueError(f"Insufficient points ({total_pts}) for 3D object decomposition")
+
+    # Scan Quality Gate: Check nominal point density against ISO / ASTM Nyquist limit
+    if total_pts > 100_000:
+        seed = points[total_pts // 2]
+        d1 = (
+            np.abs(points[:, 0] - seed[0])
+            + np.abs(points[:, 1] - seed[1])
+            + np.abs(points[:, 2] - seed[2])
+        )
+        ball_idx = np.argpartition(d1, 7999)[:8000]
+        ball = points[ball_idx]
+        inner_idx = np.argpartition(d1[ball_idx], 2999)[:3000]
+        d_nn, _ = cKDTree(ball).query(ball[inner_idx], k=2)
+    else:
+        n_sample = min(5000, total_pts)
+        stride = max(1, total_pts // n_sample)
+        full_tree = cKDTree(points)
+        d_nn, _ = full_tree.query(points[::stride][:n_sample], k=2)
+    median_nn_mm = float(np.median(d_nn[:, 1]))
+    if median_nn_mm > config.short_cutoff_mm * 1.6:
+        reason = (
+            f"Median point spacing ({median_nn_mm:.2f} mm) exceeds Nyquist cutoff limit "
+            f"({config.short_cutoff_mm * 1.6:.2f} mm) for lambda_s = {config.short_cutoff_mm:.2f} mm"
+        )
+        empty_res = RoughnessResult(svr_um=0.0, sa_um=0.0, sq_um=0.0, points=total_pts, processed_points=0, config=config)
+        dummy_patch = SurfacePatchResult(
+            patch_id=0, name="Gated", normal=(0.0, 0.0, 1.0), centroid=(0.0, 0.0, 0.0),
+            area_mm2=0.0, dims_mm=(0.0, 0.0), point_count=0, is_astm_compliant=False,
+            roughness=empty_res, points=np.zeros((0, 3)), invalid_points=np.zeros((0, 3)),
+            quality_status="GATED_LOW_POINT_DENSITY",
+        )
+        return ObjectRoughnessResult(
+            patches=[], total_points=total_pts, assigned_points=0, unassigned_points=total_pts,
+            coverage_pct=0.0, mean_svr_um=0.0, worst_svr_um=0.0, best_svr_um=0.0,
+            dominant_patch=dummy_patch, config=config, decomp_config=decomp_config,
+            unassigned_points_arr=points, evaluated_points=0,
+            evaluated_area_mm2=0.0, part_coverage_pct=0.0, quality_status="GATED_LOW_POINT_DENSITY",
+            gating_reasons=(reason,),
+        )
+
+    # Auto-adapt working pitch if scan point spacing is coarser than requested grid pitch
+    if median_nn_mm > config.grid_mm * 1.25:
+        eff_grid_mm = max(config.grid_mm, round(median_nn_mm, 2))
+        config = replace(config, grid_mm=eff_grid_mm)
+        decomp_config = replace(decomp_config, pitch_mm=eff_grid_mm)
 
     # Fast single-plane check
     if is_planar_surface(points, flatness_ratio_thresh=decomp_config.flatness_ratio_thresh):
@@ -513,7 +1150,7 @@ def decompose_3d_object(
             points, cand_idx, decomp_config, edge_tree
         )
 
-        if len(face_points) < decomp_config.min_patch_points:
+        if len(face_points) < min(20, decomp_config.min_patch_points):
             raise RuntimeError("Planar surface has too few connected, non-edge points")
         roughness = analyze_points(face_points, config=config)
         bbox = np.ptp(face_points, axis=0)
@@ -531,6 +1168,13 @@ def decompose_3d_object(
             roughness=roughness,
             points=face_points,
             invalid_points=excluded,
+            patch_type="planar",
+            mean_radius_mm=float("inf"),
+            inradius_mm=float(min(dims) / 2.0),
+            coverage_pct=100.0 * len(face_points) / max(total_pts, 1),
+            quality_status="PASS_COMPLIANT",
+            evaluated_area_mm2=area,
+            evaluated_cells=len(face_points),
         )
         return ObjectRoughnessResult(
             patches=[single_patch],
@@ -545,251 +1189,17 @@ def decompose_3d_object(
             config=config,
             decomp_config=decomp_config,
             unassigned_points_arr=excluded,
+            quality_status="PASS_COMPLIANT",
+            gating_reasons=(),
+            evaluated_area_mm2=area,
+            evaluated_points=len(face_points),
+            part_coverage_pct=100.0 * len(face_points) / total_pts,
+            area_weighted_svr_um=roughness.svr_um,
         )
 
-    # 1. Subsample for fast plane discovery
-    if progress:
-        progress("Discovering dominant 3D planes", 0.15)
-
-    stride = max(1, total_pts // decomp_config.subsample_target)
-    sub = points[::stride]
-
-    rng = np.random.default_rng(42)
-    rem = sub.copy()
-    plane_models: list[tuple[np.ndarray, float, np.ndarray]] = []
-
-    min_inliers = max(
-        min(100, len(sub) // (decomp_config.max_faces * 2)),
-        decomp_config.min_patch_points // stride,
-        int(0.015 * len(sub)),
-    )
-
-    for _ in range(decomp_config.max_faces * 2):
-        if len(rem) < min_inliers:
-            break
-        best_inliers: np.ndarray = np.array([], dtype=np.int64)
-        best_n: np.ndarray | None = None
-        best_d: float | None = None
-
-        triplets = rng.integers(0, len(rem), size=(decomp_config.ransac_iterations, 3))
-        for t in triplets:
-            p1, p2, p3 = rem[t]
-            n = np.cross(p2 - p1, p3 - p1)
-            norm = float(np.linalg.norm(n))
-            if norm < 1e-6:
-                continue
-            n /= norm
-            d = -float(np.dot(n, p1))
-            dists = np.abs(np.dot(rem, n) + d)
-            inliers = np.where(dists < decomp_config.plane_distance_thresh_mm)[0]
-            if len(inliers) > len(best_inliers):
-                best_inliers = inliers
-                best_n, best_d = n, d
-                if len(inliers) > 0.40 * len(rem):
-                    break
-
-        if len(best_inliers) < min_inliers:
-            break
-
-        # Refine on inliers with SVD
-        in_pts = rem[best_inliers]
-        c = np.mean(in_pts, axis=0)
-        _, _, v = np.linalg.svd(in_pts - c, full_matrices=False)
-        n = v[2] / np.linalg.norm(v[2])
-        # Orient normal vector outward from global object centroid
-        c_global = np.mean(points, axis=0)
-        if np.dot(n, c - c_global) < 0:
-            n = -n
-        d = -float(np.dot(n, c))
-
-        # Check for duplicate / parallel planes within min_plane_separation_mm
-        is_duplicate = False
-        cos_parallel = np.cos(np.radians(decomp_config.parallel_angle_thresh_deg))
-        for existing_n, existing_d, _ in plane_models:
-            dot = abs(float(np.dot(n, existing_n)))
-            if dot > cos_parallel:
-                sep = abs(float(np.dot(c, existing_n) + existing_d))
-                if sep < decomp_config.min_plane_separation_mm:
-                    is_duplicate = True
-                    break
-
-        # Remove inliers from discovery set
-        dists = np.abs(np.dot(rem, n) + d)
-        rem = rem[dists >= decomp_config.plane_distance_thresh_mm]
-
-        if is_duplicate:
-            continue
-
-        plane_models.append((n, d, c))
-
-        if len(plane_models) >= decomp_config.max_faces:
-            break
-
-    if not plane_models:
-        raise RuntimeError("No dominant planar faces could be extracted from 3D object scan")
-
-    # 2. Simultaneous Closest-Plane Assignment
-    if progress:
-        progress("Building spatial index & assigning points", 0.20)
-
-    dists_matrix = np.column_stack([np.abs(np.dot(points, n) + d) for n, d, c in plane_models])
-    min_dist_plane = np.argmin(dists_matrix, axis=1)
-    min_dist_val = np.min(dists_matrix, axis=1)
-
-    edge_tree = cKDTree(points)
-    raw_patches: list[dict[str, Any]] = []
-
-    for model_idx, (n, d, c) in enumerate(plane_models):
-        if progress:
-            frac = 0.20 + 0.40 * (model_idx / max(1, len(plane_models)))
-            progress(f"Segmenting Face {model_idx + 1}/{len(plane_models)}", frac)
-
-        cand_mask = (min_dist_plane == model_idx) & (min_dist_val < decomp_config.plane_distance_thresh_mm)
-        cand_idx = np.where(cand_mask)[0]
-        face_idx, face_pts, invalid_pts = _clean_face_points(
-            points, cand_idx, decomp_config, edge_tree, plane_n=n, plane_models=plane_models, current_model_idx=model_idx
-        )
-        if len(face_pts) < decomp_config.min_patch_points:
-            continue
-
-        # Coordinate projection onto local face plane
-        c_face = np.mean(face_pts, axis=0)
-        diff = face_pts - c_face
-        cov = (diff.T @ diff) / max(len(face_pts), 1)
-        _, _, v = np.linalg.svd(cov)
-        u_raw, v_raw, normal = v[0], v[1], v[2]
-        c_global = np.mean(points, axis=0)
-        if np.dot(normal, c_face - c_global) < 0:
-            normal = -normal
-
-        # Find minimum area bounding box dimensions in 2D
-        u_proj = np.dot(diff, u_raw)
-        v_proj = np.dot(diff, v_raw)
-        try:
-            hull = ConvexHull(np.column_stack([u_proj, v_proj]))
-            uh = u_proj[hull.vertices]
-            vh = v_proj[hull.vertices]
-        except Exception:
-            step = max(1, len(u_proj) // 5000)
-            uh, vh = u_proj[::step], v_proj[::step]
-
-        angles = np.linspace(0, np.pi / 2, 45)
-        cos_t = np.cos(angles)[:, None]
-        sin_t = np.sin(angles)[:, None]
-        rot_u = cos_t * uh[None, :] - sin_t * vh[None, :]
-        rot_v = sin_t * uh[None, :] + cos_t * vh[None, :]
-        w_u = np.ptp(rot_u, axis=1)
-        w_v = np.ptp(rot_v, axis=1)
-        areas = w_u * w_v
-        best_idx = int(np.argmin(areas))
-        area_est = float(areas[best_idx])
-        u_range = max(float(w_u[best_idx]), float(w_v[best_idx]))
-        v_range = min(float(w_u[best_idx]), float(w_v[best_idx]))
-
-        if area_est < decomp_config.min_patch_area_mm2:
-            continue
-
-        raw_patches.append(
-            {
-                "points": face_pts,
-                "indices": face_idx,
-                "normal": tuple(float(x) for x in normal),
-                "centroid": tuple(float(x) for x in c_face),
-                "area_mm2": area_est,
-                "dims_mm": (round(u_range, 1), round(v_range, 1)),
-                "point_count": len(face_pts),
-                "invalid_points": invalid_pts,
-            }
-        )
-
-    if not raw_patches:
-        raise RuntimeError("Segmented faces did not meet minimum area requirements")
-
-    # Sort patches deterministically by canonical 3D orientation (+Z, -Z, +X, -X, +Y, -Y)
-    def canonical_patch_sort_key(p: dict[str, Any]) -> tuple[int, int, float]:
-        n = np.asarray(p["normal"])
-        axis = int(np.argmax(np.abs(n)))  # 0 for X, 1 for Y, 2 for Z
-        axis_rank = 0 if axis == 2 else (1 if axis == 0 else 2)  # Z (top/bottom) -> X (right/left) -> Y (front/back)
-        sign = 0 if n[axis] >= 0 else 1
-        return (axis_rank, sign, -float(p["area_mm2"]))
-
-    raw_patches.sort(key=canonical_patch_sort_key)
-
-    # 3. Metrology execution per surface patch
-    from .analyze import analyze_points
-
-    patches: list[SurfacePatchResult] = []
-    final_assigned_mask = np.zeros(total_pts, dtype=bool)
-    total_assigned = 0
-
-    for idx, rp in enumerate(raw_patches):
-        patch_id = idx + 1
-        pct = 0.60 + 0.35 * (idx / max(1, len(raw_patches)))
-        if progress:
-            progress(f"Analyzing ASTM roughness for Face {patch_id}/{len(raw_patches)}", pct)
-
-        face_pts = rp["points"]
-        try:
-            r = analyze_points(face_pts, config=config)
-        except (ValueError, RuntimeError) as exc:
-            logger.warning(
-                "ASTM roughness analysis failed for segmented patch %d: %s; points returned to unassigned pool",
-                patch_id,
-                exc,
-            )
-            continue
-
-        final_assigned_mask[rp["indices"]] = True
-        total_assigned += len(face_pts)
-
-        # Name based on area rank and dimensions
-        dims = rp["dims_mm"]
-        is_compliant = bool(rp["area_mm2"] >= decomp_config.astm_min_area_mm2 and min(dims) >= 50.0)
-        face_name = f"Face {len(patches) + 1} ({dims[0]:.0f}×{dims[1]:.0f} mm)"
-
-        patch_res = SurfacePatchResult(
-            patch_id=len(patches) + 1,
-            name=face_name,
-            normal=rp["normal"],
-            centroid=rp["centroid"],
-            area_mm2=rp["area_mm2"],
-            dims_mm=dims,
-            point_count=len(face_pts),
-            is_astm_compliant=is_compliant,
-            roughness=r,
-            points=face_pts,
-            invalid_points=rp.get("invalid_points", np.zeros((0, 3), dtype=np.float64)),
-        )
-        patches.append(patch_res)
-
-    if not patches:
-        raise RuntimeError("Segmented faces could not be processed for ASTM roughness")
-
-    if progress:
-        progress("Complete", 1.0)
-
-    # Global summary calculations
-    areas = np.array([p.area_mm2 for p in patches])
-    svrs = np.array([p.roughness.svr_um for p in patches])
-    mean_svr = float(np.sum(areas * svrs) / np.sum(areas))
-    worst_svr = float(np.max(svrs))
-    best_svr = float(np.min(svrs))
-    dominant = patches[0]
-    coverage = float(total_assigned / total_pts * 100.0)
-    unassigned = total_pts - total_assigned
-    unassigned_pts = points[~final_assigned_mask]
-
-    return ObjectRoughnessResult(
-        patches=patches,
-        total_points=total_pts,
-        assigned_points=total_assigned,
-        unassigned_points=unassigned,
-        coverage_pct=coverage,
-        mean_svr_um=mean_svr,
-        worst_svr_um=worst_svr,
-        best_svr_um=best_svr,
-        dominant_patch=dominant,
+    return _analyze_segmented_faces(
+        points,
         config=config,
         decomp_config=decomp_config,
-        unassigned_points_arr=unassigned_pts,
+        progress=progress,
     )

@@ -72,6 +72,7 @@ def test_cli_3d_mode(tmp_path: Path):
     np.savetxt(csv_file, pts, delimiter=",", header="x,y,z", comments="")
 
     metrics_out = tmp_path / "metrics_3d.json"
+    heatmap_out = tmp_path / "heatmaps_3d.npz"
 
     res = subprocess.run(
         [
@@ -84,6 +85,8 @@ def test_cli_3d_mode(tmp_path: Path):
             "0.5",
             "--metrics-out",
             str(metrics_out),
+            "--heatmap-out",
+            str(heatmap_out),
         ],
         capture_output=True,
         text=True,
@@ -93,5 +96,6 @@ def test_cli_3d_mode(tmp_path: Path):
     )
     assert "Multi-Surface 3D Object Roughness Report" in res.stdout
     assert metrics_out.is_file()
+    assert heatmap_out.is_file()
     loaded = json.loads(metrics_out.read_text(encoding="utf-8"))
     assert "patches" in loaded

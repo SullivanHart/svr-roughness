@@ -36,11 +36,16 @@ def test_roughness_result_units_and_dimensions():
 
 
 def test_comparator_equivalents():
-    # Test visual grade classification at various Svr thresholds
-    grades_low = RoughnessResult(svr_um=10.0, sa_um=12.0, sq_um=15.0).comparator_equivalents()
-    assert grades_low["SCRATA (A802)"] == "< A1"
+    # Ceiling grade returns tightest grade >= measured S_VR
+    grades_low = RoughnessResult(svr_um=8.0, sa_um=10.0, sq_um=12.0).comparator_equivalents()
+    assert grades_low["SCRATA (A802)"] == "A1"
     assert grades_low["GAR C-9"] == "C-9 200"
     assert grades_low["ACI SIS"] == "SIS-1"
+
+    grades_mid = RoughnessResult(svr_um=28.5, sa_um=32.0, sq_um=40.0).comparator_equivalents()
+    assert grades_mid["SCRATA (A802)"] == "A2"
+    assert grades_mid["GAR C-9"] == "C-9 720"
+    assert grades_mid["ACI SIS"] == "SIS-4"
 
     grades_high = RoughnessResult(svr_um=200.0, sa_um=220.0, sq_um=250.0).comparator_equivalents()
     assert grades_high["SCRATA (A802)"] == "> A4"

@@ -66,19 +66,41 @@ def analyze_points(
         progress("Executing ASTM WK92969 analysis", 0.40)
 
     # ── Execute the pure-Python ASTM WK92969 numerical engine ──
-    pure_res = analyze_pure_python(
-        selected,
-        voxel_size_mm=resolved.grid_mm,
-        short_cutoff_mm=resolved.short_cutoff_mm,
-        long_cutoff_mm=resolved.long_cutoff_mm,
-        variogram_points=resolved.svr_points,
-        variogram_span_mm=resolved.svr_span_mm,
-        subtract_noise=resolved.subtract_noise,
-        gaussian_mesh=resolved.gaussian_mesh,
-        detect_abnormalities=resolved.detect_abnormalities,
-        abnormality_threshold=resolved.abnormality_threshold,
-        min_abnormality_area_mm2=resolved.min_abnormality_area_mm2,
-    )
+    from .algorithm import SparseScanError
+
+    try:
+        pure_res = analyze_pure_python(
+            selected,
+            voxel_size_mm=resolved.grid_mm,
+            short_cutoff_mm=resolved.short_cutoff_mm,
+            long_cutoff_mm=resolved.long_cutoff_mm,
+            variogram_points=resolved.svr_points,
+            variogram_span_mm=resolved.svr_span_mm,
+            subtract_noise=resolved.subtract_noise,
+            gaussian_mesh=resolved.gaussian_mesh,
+            detect_abnormalities=resolved.detect_abnormalities,
+            abnormality_threshold=resolved.abnormality_threshold,
+            min_abnormality_area_mm2=resolved.min_abnormality_area_mm2,
+        )
+    except SparseScanError as exc:
+        # If user did not pass any explicit config, auto-adapt pitch to match physical scan density
+        if exc.suggested_pitch and config is None:
+            resolved = replace(resolved, grid_mm=exc.suggested_pitch)
+            pure_res = analyze_pure_python(
+                selected,
+                voxel_size_mm=resolved.grid_mm,
+                short_cutoff_mm=resolved.short_cutoff_mm,
+                long_cutoff_mm=resolved.long_cutoff_mm,
+                variogram_points=resolved.svr_points,
+                variogram_span_mm=resolved.svr_span_mm,
+                subtract_noise=resolved.subtract_noise,
+                gaussian_mesh=resolved.gaussian_mesh,
+                detect_abnormalities=resolved.detect_abnormalities,
+                abnormality_threshold=resolved.abnormality_threshold,
+                min_abnormality_area_mm2=resolved.min_abnormality_area_mm2,
+            )
+        else:
+            raise
 
     # ── Plane fit synchronized with grid rasterization coordinate frame ──
     from .result import PlaneFit

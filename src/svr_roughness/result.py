@@ -145,51 +145,45 @@ class RoughnessResult:
         return compute_heatmap_grid(self.grid, self.grid_pitch_mm, radius_mm, disc_averaging=disc_averaging)
 
     def comparator_equivalents(self) -> dict[str, str]:
-        """Convert S_VR to approximate equivalent comparator visual grades per Appendices X1-X3."""
+        """Return ceiling visual comparator grades (lowest grade >= measured S_VR)."""
         svr = self.svr_mm
 
-        # SCRATA Comparator (A802) - Appendix X2
-        if svr < 0.0214:
-            scrata = "< A1"
-        elif svr <= 0.0356:
+        # SCRATA Comparator (A802) - ceiling from reference plate measurements (A1..A4)
+        if svr <= 0.0284:
             scrata = "A1"
-        elif svr <= 0.0539:
+        elif svr <= 0.0465:
             scrata = "A2"
-        elif svr <= 0.0973:
+        elif svr <= 0.0661:
             scrata = "A3"
-        elif svr <= 0.1500:
+        elif svr <= 0.1349:
             scrata = "A4"
         else:
             scrata = "> A4"
 
-        # GAR C-9 Comparator - Appendix X1
-        if svr < 0.0089:
-            gar = "< C-9 200"
-        elif svr <= 0.0128:
+        # GAR C-9 Comparator - Appendix X1 ceiling
+        if svr <= 0.0092:
             gar = "C-9 200"
-        elif svr <= 0.0175:
+        elif svr <= 0.0163:
             gar = "C-9 300"
-        elif svr <= 0.0231:
+        elif svr <= 0.0187:
             gar = "C-9 420"
-        elif svr <= 0.0430:
+        elif svr <= 0.0274:
             gar = "C-9 560"
-        elif svr <= 0.0648:
+        elif svr <= 0.0585:
             gar = "C-9 720"
-        elif svr <= 0.0850:
+        elif svr <= 0.0711:
             gar = "C-9 900"
         else:
             gar = "> C-9 900"
 
-        # ACI Surface Indicator Scale (SIS) - Appendix X3
-        if svr < 0.0088:
-            aci = "< SIS-1"
-        elif svr <= 0.0147:
+        # ACI Surface Indicator Scale (SIS) - Appendix X3 ceiling
+        if svr <= 0.0094:
             aci = "SIS-1"
-        elif svr <= 0.0222:
+        elif svr <= 0.0199:
             aci = "SIS-2"
-        elif svr <= 0.0523:
+        elif svr <= 0.0245:
             aci = "SIS-3"
-        elif svr <= 0.1000:
+        elif svr <= 0.0801:
             aci = "SIS-4"
         else:
             aci = "> SIS-4"

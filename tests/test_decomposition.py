@@ -260,3 +260,51 @@ def test_open_boundary_peeled_without_adjacent_plane():
         max_extent = np.max(np.ptp(pts, axis=0))
         assert max_extent < 60.0  # Open perimeter margin was peeled
 
+
+def test_assigned_points_and_cutoff_propagation_and_finite_json():
+    import json
+
+    rng = np.random.default_rng(11)
+    top = _generate_synthetic_plane((0, 0, 0), (1, 0, 0), (0, 1, 0), length_u=60.0, length_v=60.0, step=0.8, rng=rng)
+    side = _generate_synthetic_plane((0, 0, 0), (1, 0, 0), (0, 0, 1), length_u=60.0, length_v=60.0, step=0.8, rng=rng)
+    corner = np.vstack([top, side])
+
+    res = decompose_3d_object(
+        corner,
+        config=RoughnessConfig(grid_mm=0.5, short_cutoff_mm=0.8, long_cutoff_mm=12.0),
+        decomp_config=None,
+    )
+    assert res.decomp_config.default_long_cutoff_mm == 12.0
+    assert res.decomp_config.short_cutoff_mm == 0.8
+
+    res_peeled = decompose_3d_object(
+        corner,
+        config=RoughnessConfig(grid_mm=0.5),
+        decomp_config=DecompositionConfig(min_patch_points=1000, edge_margin_mm=2.0),
+    )
+    assert res_peeled.assigned_points == sum(p.point_count for p in res_peeled.patches)
+
+    res_peeled.mean_svr_um = float("nan")
+    json.dumps(res_peeled.to_dict(), allow_nan=False)
+
+
+def test_3d_abnormality_detection_on_decomposed_face():
+    rng = np.random.default_rng(7)
+    top = _generate_synthetic_plane((0, 0, 0), (1, 0, 0), (0, 1, 0), length_u=60.0, length_v=60.0, step=0.5, noise_sigma=0.004, rng=rng)
+    side = _generate_synthetic_plane((0, 0, 0), (1, 0, 0), (0, 0, 1), length_u=60.0, length_v=60.0, step=0.5, noise_sigma=0.004, rng=rng)
+    # Add a 2.5 mm radius, 80 um protrusion in the center of the top face
+    bump = np.hypot(top[:, 0] - 30.0, top[:, 1] - 30.0) <= 2.5
+    top[bump, 2] += 0.080
+    corner = np.vstack([top, side])
+
+    res = decompose_3d_object(
+        corner,
+        config=RoughnessConfig(grid_mm=0.5, detect_abnormalities=True, min_abnormality_area_mm2=2.0),
+        decomp_config=DecompositionConfig(min_patch_points=1000),
+    )
+    total_abn = sum(len(p.roughness.abnormalities) for p in res.patches)
+    assert total_abn >= 1
+    abn_patch = next(p for p in res.patches if p.roughness.abnormalities)
+    assert abn_patch.roughness.abnormal_mask is not None
+    assert abn_patch.roughness.svr_clean_um < abn_patch.roughness.svr_um
+

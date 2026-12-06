@@ -19,7 +19,9 @@ from typing import NamedTuple
 import numpy as np
 from scipy import ndimage
 from scipy.fft import next_fast_len
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
+
+from .result import Abnormality
 
 
 class SparseScanError(ValueError):
@@ -28,9 +30,6 @@ class SparseScanError(ValueError):
     def __init__(self, message: str, suggested_pitch: float | None = None) -> None:
         super().__init__(message)
         self.suggested_pitch = suggested_pitch
-
-
-from .result import Abnormality
 
 
 class PurePythonResult(NamedTuple):
@@ -111,10 +110,14 @@ def pca_align_plane(points_m: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
 def rasterize_elevation_grid(
     rotated_pts_m: np.ndarray,
     pitch_m: float,
+    check_density: bool = True,
+    method: str = "bilinear",
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Rasterize 3D points onto regular 2D elevation grid using bilinear scatter interpolation.
+    """Rasterize 3D points onto regular 2D elevation grid.
 
-    Preserves the true physical contour and organic boundaries of all scanned points.
+    Supports:
+    - 'nearest': Voronoi nearest-neighbor elevation sampling (preserves 100% of roughness variance).
+    - 'bilinear': Bilinear scatter interpolation.
     """
     min_x, min_y = float(rotated_pts_m[:, 0].min()), float(rotated_pts_m[:, 1].min())
     max_x, max_y = float(rotated_pts_m[:, 0].max()), float(rotated_pts_m[:, 1].max())
@@ -126,45 +129,95 @@ def rasterize_elevation_grid(
     if steps_x < 2 or steps_y < 2:
         raise ValueError(f"Insufficient surface span to form a 2D grid at pitch {pitch_mm:.2f} mm.")
 
-    inv_pitch = 1.0 / pitch_m
-    ux = (rotated_pts_m[:, 0] - min_x) * inv_pitch
-    uy = (rotated_pts_m[:, 1] - min_y) * inv_pitch
+    if method == "nearest":
+        M = steps_y * steps_x
+        if len(rotated_pts_m) < (1 << 24) and M <= 50_000_000:
+            # Exact O(N) 4-neighbor cell-snapping (valid radius 0.75 * pitch_m <= 1.0 * pitch_m)
+            inv_p = 1.0 / pitch_m
+            ux = (rotated_pts_m[:, 0] - min_x) * inv_p
+            uy = (rotated_pts_m[:, 1] - min_y) * inv_p
+            ix0 = np.floor(ux).astype(np.int32)
+            iy0 = np.floor(uy).astype(np.int32)
+            px = np.ascontiguousarray(rotated_pts_m[:, 0], dtype=np.float64)
+            py = np.ascontiguousarray(rotated_pts_m[:, 1], dtype=np.float64)
+            r_max2 = (pitch_m * 0.75) ** 2
+            shift = 24
+            mask_idx = np.uint64((1 << shift) - 1)
+            best = np.full(M, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64)
+            p_idx = np.arange(len(rotated_pts_m), dtype=np.uint64)
+            for dy in (0, 1):
+                iy = iy0 + dy
+                vy = (iy >= 0) & (iy < steps_y)
+                dy_m = py - (min_y + iy * pitch_m)
+                dy2 = dy_m * dy_m
+                for dx in (0, 1):
+                    ix = ix0 + dx
+                    m = vy & (ix >= 0) & (ix < steps_x)
+                    dx_m = px - (min_x + ix * pitch_m)
+                    d2 = dx_m * dx_m + dy2
+                    m &= (d2 <= r_max2)
+                    if np.any(m):
+                        c = iy[m].astype(np.int64) * steps_x + ix[m]
+                        # Non-negative IEEE float64 bit representation preserves numeric order
+                        q = (d2[m].view(np.uint64) >> np.uint64(shift)) << np.uint64(shift)
+                        np.minimum.at(best, c, q | p_idx[m])
+            found = best != np.uint64(0xFFFFFFFFFFFFFFFF)
+            valid = found.reshape(steps_y, steps_x)
+            grid_z = np.full((steps_y, steps_x), np.nan, dtype=np.float64)
+            win_idx = (best[found] & mask_idx).astype(np.intp)
+            grid_z[valid] = rotated_pts_m[win_idx, 2]
+        else:
+            gx = np.arange(steps_x) * pitch_m + min_x
+            gy = np.arange(steps_y) * pitch_m + min_y
+            gxx, gyy = np.meshgrid(gx, gy)
+            tree = cKDTree(rotated_pts_m[:, :2])
+            dists, idxs = tree.query(np.column_stack([gxx.ravel(), gyy.ravel()]))
+            dists = dists.reshape(steps_y, steps_x)
+            idxs = idxs.reshape(steps_y, steps_x)
+            valid = dists <= pitch_m * 0.75
+            grid_z = np.zeros((steps_y, steps_x), dtype=np.float64)
+            grid_z[valid] = rotated_pts_m[idxs[valid], 2]
+            grid_z[~valid] = np.nan
+    else:
+        inv_pitch = 1.0 / pitch_m
+        ux = (rotated_pts_m[:, 0] - min_x) * inv_pitch
+        uy = (rotated_pts_m[:, 1] - min_y) * inv_pitch
 
-    ix0 = np.clip(np.floor(ux).astype(np.int32), 0, max(0, steps_x - 2))
-    iy0 = np.clip(np.floor(uy).astype(np.int32), 0, max(0, steps_y - 2))
-    fx = np.clip(ux - ix0, 0.0, 1.0)
-    fy = np.clip(uy - iy0, 0.0, 1.0)
+        ix0 = np.clip(np.floor(ux).astype(np.int32), 0, max(0, steps_x - 2))
+        iy0 = np.clip(np.floor(uy).astype(np.int32), 0, max(0, steps_y - 2))
+        fx = np.clip(ux - ix0, 0.0, 1.0)
+        fy = np.clip(uy - iy0, 0.0, 1.0)
 
-    w00 = (1.0 - fx) * (1.0 - fy)
-    w10 = fx * (1.0 - fy)
-    w01 = (1.0 - fx) * fy
-    w11 = fx * fy
+        w00 = (1.0 - fx) * (1.0 - fy)
+        w10 = fx * (1.0 - fy)
+        w01 = (1.0 - fx) * fy
+        w11 = fx * fy
 
-    M = steps_y * steps_x
-    z = rotated_pts_m[:, 2]
-    idx00 = iy0 * steps_x + ix0
-    idx10 = iy0 * steps_x + (ix0 + 1)
-    idx01 = (iy0 + 1) * steps_x + ix0
-    idx11 = (iy0 + 1) * steps_x + (ix0 + 1)
+        M = steps_y * steps_x
+        z = rotated_pts_m[:, 2]
+        idx00 = iy0 * steps_x + ix0
+        idx10 = iy0 * steps_x + (ix0 + 1)
+        idx01 = (iy0 + 1) * steps_x + ix0
+        idx11 = (iy0 + 1) * steps_x + (ix0 + 1)
 
-    grid_sum_w = (
-        np.bincount(idx00, weights=w00, minlength=M)
-        + np.bincount(idx10, weights=w10, minlength=M)
-        + np.bincount(idx01, weights=w01, minlength=M)
-        + np.bincount(idx11, weights=w11, minlength=M)
-    ).reshape(steps_y, steps_x)
+        grid_sum_w = (
+            np.bincount(idx00, weights=w00, minlength=M)
+            + np.bincount(idx10, weights=w10, minlength=M)
+            + np.bincount(idx01, weights=w01, minlength=M)
+            + np.bincount(idx11, weights=w11, minlength=M)
+        ).reshape(steps_y, steps_x)
 
-    grid_sum_zw = (
-        np.bincount(idx00, weights=w00 * z, minlength=M)
-        + np.bincount(idx10, weights=w10 * z, minlength=M)
-        + np.bincount(idx01, weights=w01 * z, minlength=M)
-        + np.bincount(idx11, weights=w11 * z, minlength=M)
-    ).reshape(steps_y, steps_x)
+        grid_sum_zw = (
+            np.bincount(idx00, weights=w00 * z, minlength=M)
+            + np.bincount(idx10, weights=w10 * z, minlength=M)
+            + np.bincount(idx01, weights=w01 * z, minlength=M)
+            + np.bincount(idx11, weights=w11 * z, minlength=M)
+        ).reshape(steps_y, steps_x)
 
-    valid = grid_sum_w > 1e-5
-    grid_z = np.zeros((steps_y, steps_x), dtype=np.float64)
-    grid_z[valid] = grid_sum_zw[valid] / grid_sum_w[valid]
-    grid_z[~valid] = np.nan
+        valid = grid_sum_w > 1e-5
+        grid_z = np.zeros((steps_y, steps_x), dtype=np.float64)
+        grid_z[valid] = grid_sum_zw[valid] / grid_sum_w[valid]
+        grid_z[~valid] = np.nan
 
     span_x_mm = (max_x - min_x) * 1000.0
     span_y_mm = (max_y - min_y) * 1000.0
@@ -172,7 +225,7 @@ def rasterize_elevation_grid(
     n_points = max(len(rotated_pts_m), 1)
     approx_spacing_mm = math.sqrt(box_area_mm2 / n_points)
 
-    if approx_spacing_mm > pitch_mm * 2.0:
+    if check_density and approx_spacing_mm > pitch_mm * 2.0:
         # Suggest a pitch matching approximately 0.55x to 1.0x the point spacing (rounded up to nearest 0.1mm)
         suggested_pitch = max(0.40, math.ceil(round(approx_spacing_mm * 0.55, 2) * 10.0) / 10.0)
         if suggested_pitch <= pitch_mm:
@@ -308,20 +361,6 @@ def apply_dual_pass_gaussian_filter(
     return z_short
 
 
-def _fft_convolve2d_same(in1: np.ndarray, in2: np.ndarray) -> np.ndarray:
-    """2D FFT convolution matching scipy.signal.fftconvolve(..., mode='same')."""
-    s1 = in1.shape
-    s2 = in2.shape
-    shape = (s1[0] + s2[0] - 1, s1[1] + s2[1] - 1)
-    fast_shape = (next_fast_len(shape[0]), next_fast_len(shape[1]))
-    sp1 = np.fft.rfft2(in1, s=fast_shape)
-    sp2 = np.fft.rfft2(in2, s=fast_shape)
-    ret = np.fft.irfft2(sp1 * sp2, s=fast_shape)
-    f0 = (s2[0] - 1) // 2
-    f1 = (s2[1] - 1) // 2
-    return ret[f0 : f0 + s1[0], f1 : f1 + s1[1]]
-
-
 def compute_variogram_and_svr(
     roughness_z_m: np.ndarray,
     pitch_m: float,
@@ -349,8 +388,8 @@ def compute_variogram_and_svr(
     max_cells = int(math.ceil(max_ev_m / pitch_m))
     z_um = np.where(mask, roughness_z_m, 0.0) * 1e6
     weights = mask.astype(np.float64)
-    pad_h = height + max_cells + 1
-    pad_w = width + max_cells + 1
+    pad_h = next_fast_len(height + max_cells + 1)
+    pad_w = next_fast_len(width + max_cells + 1)
 
     # Cross-correlations count measured pairs and their two squared terms.
     z_fft = np.fft.rfft2(z_um, s=(pad_h, pad_w))
@@ -591,26 +630,28 @@ def detect_surface_abnormalities(
     abnormalities: list[Abnormality] = []
     abnormal_mask = np.zeros_like(valid_mask, dtype=bool)
 
+    slices = ndimage.find_objects(labeled)
     cluster_counter = 1
-    for feat_id in range(1, num_features + 1):
+    for feat_id, sl in enumerate(slices, start=1):
         c_count = int(cluster_sizes[feat_id]) if feat_id < len(cluster_sizes) else 0
-        if c_count < min_cells:
+        if c_count < min_cells or sl is None:
             continue
 
-        c_mask = (labeled == feat_id)
-        abnormal_mask |= c_mask
+        c_sub = (labeled[sl] == feat_id)
+        abnormal_mask[sl] |= c_sub
 
         area_mm2 = float(c_count * cell_area_mm2)
         diameter_mm = float(2.0 * math.sqrt(area_mm2 / math.pi))
 
-        cluster_z_vals = roughness_grid_mm[c_mask]
+        cluster_z_vals = roughness_grid_mm[sl][c_sub]
         mean_z = float(np.mean(cluster_z_vals))
         kind = "protrusion" if mean_z >= 0 else "depression"
         peak_dev_um = float(np.max(np.abs(cluster_z_vals)) * 1000.0)
 
-        y_indices, x_indices = np.where(c_mask)
-        centroid_u = float(np.mean(x_indices) * pitch_mm)
-        centroid_v = float(np.mean(y_indices) * pitch_mm)
+        y_off, x_off = sl[0].start, sl[1].start
+        y_indices, x_indices = np.where(c_sub)
+        centroid_u = float(np.mean(x_indices + x_off) * pitch_mm)
+        centroid_v = float(np.mean(y_indices + y_off) * pitch_mm)
 
         abnormalities.append(
             Abnormality(
@@ -667,7 +708,8 @@ def analyze_pure_python(
     grid_z_m, valid_mask, origin_x_m, origin_y_m = rasterize_elevation_grid(all_rotated_m, voxel_size_m)
 
     # Dynamic instrument noise estimation on elevation grid via 2D discrete Laplacian MAD:
-    lap = _fft_convolve2d_same(grid_z_m, np.array([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float64))
+    lap_kernel = np.array([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    lap = ndimage.convolve(grid_z_m, lap_kernel, mode="constant", cval=0.0)
     valid_lap = valid_mask & np.isfinite(lap)
     if np.any(valid_lap):
         mad = float(np.median(np.abs(lap[valid_lap] - np.median(lap[valid_lap]))))
